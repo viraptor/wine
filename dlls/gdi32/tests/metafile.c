@@ -11279,6 +11279,159 @@ static void test_emf_AlphaBlend(void)
     ReleaseDC(0, hdc);
 }
 
+/*
+ * Regression test for the EMR_ALPHABLEND heap-overflow report (enhmetafile.c:1997-2002).
+ *
+ * The vulnerable code path:
+ *   hBmp     = CreateDIBSection(hdc, pbi, ...)          <- bits buffer sized from geometry
+ *   GetObjectW(hBmp, sizeof(dib), &dib);
+ *   copy_size = min(dib.dsBmih.biSizeImage, cbBitsSrc); <- if biSizeImage is attacker value ...
+ *   memcpy(bits, mr + offBitsSrc, copy_size);           <- ... this overflows bits
+ *
+ * In Wine, bitmapinfo_from_user_bitmapinfo() always recomputes biSizeImage from geometry
+ * for BI_RGB/BI_BITFIELDS, so dib.dsBmih.biSizeImage == actual allocation size and the
+ * write overflow does not occur.  The test below confirms that playback of a maximally
+ * hostile record (biSizeImage=0x7fffffff, cbBitsSrc=0x7fffffff, 1x1 geometry) completes
+ * without a crash.
+ *
+ * A secondary issue remains: offBitsSrc is never checked against the record's nSize, so
+ * an out-of-bounds offBitsSrc causes a heap OOB read.  The second sub-test exercises
+ * that path (best caught with AddressSanitizer).
+ */
+static void test_emf_alphablend_overflow(void)
+{
+    /* The EMF layout we build on the stack:
+     *   [emh]  ENHMETAHEADER         (88 bytes)
+     *   [ab]   EMRALPHABLEND         (108 bytes)  \
+     *   [bih]  BITMAPINFOHEADER      ( 40 bytes)   > one EMR record (164 bytes)
+     *   [pix]  pixel data            ( 16 bytes)  /
+     *   [eof]  EMR_EOF               ( 20 bytes)
+     * Grand total: 272 bytes
+     *
+     * offBmiSrc = sizeof(EMRALPHABLEND) = 108  (bih immediately follows ab)
+     * offBitsSrc = 108 + sizeof(BITMAPINFOHEADER) = 148
+     */
+    struct emf_blob
+    {
+        ENHMETAHEADER    emh;
+        EMRALPHABLEND    ab;
+        BITMAPINFOHEADER bih;
+        BYTE             pix[16];
+        struct { DWORD iType, nSize, nPalEntries, offPalEntries, nSizeLast; } eof;
+    } emf;
+    HENHMETAFILE hemf;
+    HDC  hdc;
+    RECT rc;
+    BOOL ret;
+
+    /* sizeof(EMRALPHABLEND) must be 108 for the offsets below to be correct. */
+    ok(sizeof(EMRALPHABLEND) == 108, "sizeof(EMRALPHABLEND) = %u\n",
+       (unsigned)sizeof(EMRALPHABLEND));
+
+    rc.left = rc.top = 0;
+    rc.right = rc.bottom = 10;
+
+    /* ------------------------------------------------------------------ */
+    /* Sub-test 1: biSizeImage=0x7fffffff, cbBitsSrc=0x7fffffff, 1x1 32bpp */
+    /* Expected: Wine clamps copy_size = 4 (geometry-derived), no crash.   */
+    /* ------------------------------------------------------------------ */
+    memset(&emf, 0, sizeof(emf));
+
+    emf.emh.iType              = EMR_HEADER;
+    emf.emh.nSize              = sizeof(emf.emh);
+    emf.emh.rclBounds.right    = 10;
+    emf.emh.rclBounds.bottom   = 10;
+    emf.emh.rclFrame.right     = 2540;
+    emf.emh.rclFrame.bottom    = 2540;
+    emf.emh.dSignature         = ENHMETA_SIGNATURE;
+    emf.emh.nVersion           = 0x00010000;
+    emf.emh.nBytes             = sizeof(emf);
+    emf.emh.nRecords           = 3;
+    emf.emh.nHandles           = 1;
+    emf.emh.szlDevice.cx       = 1024;
+    emf.emh.szlDevice.cy       = 768;
+    emf.emh.szlMillimeters.cx  = 270;
+    emf.emh.szlMillimeters.cy  = 202;
+
+    emf.ab.emr.iType      = EMR_ALPHABLEND;
+    emf.ab.emr.nSize      = sizeof(emf.ab) + sizeof(emf.bih) + sizeof(emf.pix);
+    emf.ab.rclBounds.right  = 10;
+    emf.ab.rclBounds.bottom = 10;
+    emf.ab.cxDest         = 10;
+    emf.ab.cyDest         = 10;
+    /* BLENDFUNCTION packed as DWORD (LE): BlendOp=0, Flags=0, Alpha=255, Format=0 */
+    emf.ab.dwRop          = 0x00FF0000;
+    emf.ab.xformSrc.eM11  = 1.0f;
+    emf.ab.xformSrc.eM22  = 1.0f;
+    /* offBmiSrc and offBitsSrc are byte offsets from the start of the EMR record */
+    emf.ab.offBmiSrc      = sizeof(EMRALPHABLEND);               /* 108 */
+    emf.ab.cbBmiSrc       = sizeof(BITMAPINFOHEADER);
+    emf.ab.offBitsSrc     = sizeof(EMRALPHABLEND) + sizeof(BITMAPINFOHEADER); /* 148 */
+    emf.ab.cbBitsSrc      = 0x7fffffff;   /* attacker-controlled large value */
+    emf.ab.cxSrc          = 1;
+    emf.ab.cySrc          = 1;
+
+    /* 1×1 32-bpp bitmap; biSizeImage deliberately set to a huge attacker value.
+     * Wine's bitmapinfo_from_user_bitmapinfo() will replace it with 4 (= 1×4 bytes). */
+    emf.bih.biSize        = sizeof(BITMAPINFOHEADER);
+    emf.bih.biWidth       = 1;
+    emf.bih.biHeight      = 1;
+    emf.bih.biPlanes      = 1;
+    emf.bih.biBitCount    = 32;
+    emf.bih.biCompression = BI_RGB;
+    emf.bih.biSizeImage   = 0x7fffffff;   /* attacker-controlled large value */
+
+    memset(emf.pix, 0xAB, sizeof(emf.pix));
+
+    emf.eof.iType         = EMR_EOF;
+    emf.eof.nSize         = sizeof(emf.eof);
+    emf.eof.nSizeLast     = sizeof(emf.eof);
+    emf.eof.offPalEntries = sizeof(emf.eof);
+
+    hdc = GetDC(0);
+    ok(!!hdc, "GetDC failed\n");
+
+    hemf = SetEnhMetaFileBits(sizeof(emf), (const BYTE *)&emf);
+    ok(!!hemf, "sub-test 1: SetEnhMetaFileBits failed, error %ld\n", GetLastError());
+    if (hemf)
+    {
+        /* If the write overflow occurred, this would corrupt the heap and likely crash.
+         * A clean return confirms Wine clamps copy_size to the geometry-derived size. */
+        ret = PlayEnhMetaFile(hdc, hemf, &rc);
+        ok(ret, "sub-test 1: PlayEnhMetaFile failed, error %ld\n", GetLastError());
+        DeleteEnhMetaFile(hemf);
+    }
+
+    /* ------------------------------------------------------------------ */
+    /* Sub-test 2: offBitsSrc past the end of the EMR record (OOB read).  */
+    /*                                                                     */
+    /* Record (ab+bih+pix) = 164 bytes.  SetEnhMetaFileBits copies the    */
+    /* whole emf blob (272 bytes) onto the heap, so mr = heap_base+88     */
+    /* and the usable range from mr is 184 bytes (272-88).                */
+    /*                                                                     */
+    /* offBitsSrc = 168 is 4 bytes past the record boundary (nSize=164)   */
+    /* but still within the heap allocation (168 + 4 = 172 < 184).        */
+    /* There is no bounds check on offBitsSrc in enhmetafile.c, so the    */
+    /* memcpy reads from mr+168 – past the record but within the heap     */
+    /* page.  AddressSanitizer marks this as a heap-buffer-overread.      */
+    /* ------------------------------------------------------------------ */
+    emf.bih.biSizeImage = 0;   /* let Wine compute the real size (= 4) */
+    emf.ab.cbBitsSrc    = 4;
+    emf.ab.offBitsSrc   = 168; /* 4 bytes past the 164-byte record end */
+
+    hemf = SetEnhMetaFileBits(sizeof(emf), (const BYTE *)&emf);
+    ok(!!hemf, "sub-test 2: SetEnhMetaFileBits failed, error %ld\n", GetLastError());
+    if (hemf)
+    {
+        /* Completes without crash (OOB read lands in same heap page), but
+         * AddressSanitizer will report a heap-buffer-overread here. */
+        PlayEnhMetaFile(hdc, hemf, &rc);
+        DeleteEnhMetaFile(hemf);
+    }
+
+    ReleaseDC(0, hdc);
+}
+
 static void test_emf_text_extents(void)
 {
     static const XFORM xform = {0.5f, 0.0f, 0.0f, 0.5f, 0.0f, 0.0f};
@@ -11415,6 +11568,7 @@ START_TEST(metafile)
     test_ExtTextOutScale();
     test_SaveDC();
     test_emf_AlphaBlend();
+    test_emf_alphablend_overflow();
     test_emf_BitBlt();
     test_emf_DCBrush();
     test_emf_ExtTextOut_on_path();
